@@ -1,0 +1,24 @@
+{% extends "base.html" %}
+{% block title %}复制结果 - 归档桶清理{% endblock %}
+{% block content %}
+<h1>复制成功</h1>
+<p>已把 <strong>{{ obj.name }}</strong> 的 {{ versions|length }} 个正文版本复制到新对象键
+<strong>{{ new_key }}</strong>(复制日期 {{ today }},保留期从今天起重新计算)。</p>
+
+<table>
+  <tr><th>源版本</th><th>新对象版号</th><th>大小</th><th>创建日期(副本)</th><th>下载副本</th></tr>
+  {% for v in versions %}
+  <tr class="copied" data-src-vid="{{ v.src_id }}" data-version="{{ v.version_num }}">
+    <td>{{ obj.name }} v{{ v.version_num }}</td>
+    <td>v{{ v.version_num }}</td>
+    <td>{{ size(v.content) }} B</td>
+    <td>{{ today }}</td>
+    <td><a href="{{ url_for('download', vid=v.id) }}">下载 v{{ v.version_num }}</a></td>
+  </tr>
+  {% endfor %}
+</table>
+
+<p>副本沿用原版号;即使源对象之后被清理移除,也可在新对象下按版下载原正文。</p>
+<p><a href="{{ url_for('object_page', oid=new_oid) }}">打开新对象 {{ new_key }}</a>
+ | <a href="{{ url_for('index') }}">返回对象列表</a></p>
+{% endblock %}

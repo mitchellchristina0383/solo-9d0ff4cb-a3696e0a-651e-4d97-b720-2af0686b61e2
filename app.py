@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""归档桶旧版本清理页(Flask + SQLite)。
+"""归档桶旧版本清理与复制页(Flask + SQLite)。
 
 模拟带版本控制的归档桶:
 - 每个对象有多个版本;删除标记(is_delete_marker=1, content=NULL)也是一种版本;
@@ -7,7 +7,9 @@
 - 撤销删除 = 删除当前删除标记,最近一版正文自动恢复为当前版;
 - 清理页先预览"已过保留期的非当前版正文"清单,执行时只删清单里仍符合条件的版本;
 - 某对象的历史正文全部清空后,才回收其删除标记;
-- 可指定一个版本模拟删除失败,结果页展示实际删掉的版本与回收的正文大小。
+- 可指定一个版本模拟删除失败,结果页展示实际删掉的版本与回收的正文大小;
+- 对象页可勾选正文版本复制到新对象键:副本沿用原版号、创建日期取复制当天;
+  任一所选版本已回收或目标键已存在时,整次复制原子拒绝并说明原因。
 """
 import datetime
 import os
@@ -20,6 +22,7 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("DB_PATH", os.path.join(BASE_DIR, "data", "archive.db"))
 RETENTION_DAYS = int(os.environ.get("RETENTION_DAYS", "30"))
 PORT = int(os.environ.get("PORT", "8000"))
+MAX_KEY_LEN = 200
 
 app = Flask(__name__)
 
@@ -90,6 +93,21 @@ def content_size(content):
     return len(content.encode("utf-8"))
 
 
+def normalize_key(raw):
+    """校验并规范化新对象键;返回 (key, 错误说明)。"""
+    key = (raw or "").strip()
+    if not key:
+        return None, "新对象键不能为空"
+    if len(key) > MAX_KEY_LEN:
+        return None, f"新对象键过长(最多 {MAX_KEY_LEN} 个字符)"
+    if any(ord(ch) < 32 for ch in key):
+        return None, "新对象键不能包含控制字符"
+    parts = key.split("/")
+    if key.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        return None, "新对象键不能以 / 开头,也不能包含 //、. 或 .. 路径段"
+    return key, None
+
+
 def seed(db):
     today = datetime.date.today()
     for name, versions in SEED:
@@ -148,6 +166,119 @@ def index():
                            size=content_size)
 
 
+def copy_candidates(versions):
+    """可勾选复制的版本:非删除标记且正文未被回收。"""
+    return [v for v in versions if not v["is_delete_marker"]
+            and v["content"] is not None]
+
+
+@app.post("/object/<int:oid>/copy")
+def copy_versions(oid):
+    """把所选正文版本复制到新对象键。
+
+    整次复制是原子的:任一所选版本已被回收、不存在或不属于该对象,
+    或目标键已存在,则整次拒绝并说明原因。副本沿用原版号,
+    创建日期取复制当天(保留期从当天重新起算)。
+    """
+    db = get_db()
+    obj = db.execute("SELECT * FROM objects WHERE id=?", (oid,)).fetchone()
+    if obj is None:
+        abort(404)
+
+    key, key_error = normalize_key(request.form.get("new_key"))
+    selected = list(dict.fromkeys(
+        vid for vid in request.form.getlist("version_ids", type=int)
+        if vid is not None))
+    reasons = []
+    if key_error:
+        reasons.append(key_error)
+    if not selected:
+        reasons.append("未勾选任何要复制的正文版本")
+
+    source_versions = []
+    recycled = False
+    if selected:
+        by_id = {}
+        for v in db.execute("SELECT * FROM versions WHERE object_id=?",
+                            (oid,)).fetchall():
+            by_id[v["id"]] = v
+        for vid in selected:
+            v = by_id.get(vid)
+            if v is None:
+                reasons.append(f"版本 ID {vid} 不存在或不属于 {obj['name']}")
+            elif v["is_delete_marker"]:
+                reasons.append(f"{obj['name']} v{v['version_num']} 是删除标记,无正文可复制")
+            elif v["content"] is None:
+                reasons.append(f"{obj['name']} v{v['version_num']} 的正文已被清理回收")
+                recycled = True
+            else:
+                source_versions.append(v)
+
+    # 目标键已存在、所选版本已被回收,都是提交时的状态冲突 -> 409;
+    # 键非法、未选择、版本 ID 不存在/是删除标记,属于请求不合法 -> 400。
+    conflict = recycled
+    if key_error is None:
+        if db.execute("SELECT 1 FROM objects WHERE name=?", (key,)).fetchone():
+            conflict = True
+            reasons.append(f"目标对象键 {key} 已存在,拒绝覆盖")
+
+    if reasons:
+        return render_template(
+            "copy_error.html", obj=obj, new_key=request.form.get("new_key", ""),
+            reasons=reasons), (409 if conflict else 400)
+    # 按原版号排序后再写入,版本号沿用源版本
+    source_versions.sort(key=lambda v: v["version_num"])
+    source_ids = [v["id"] for v in source_versions]
+    today = datetime.date.today().isoformat()
+    try:
+        # 校验与写入放在同一个写锁事务里:提交瞬间若目标键被抢先创建、
+        # 或所选版本刚被清理回收,则整次回滚拒绝。
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("SELECT 1 FROM objects WHERE name=?", (key,)).fetchone():
+            db.rollback()
+            return render_template(
+                "copy_error.html", obj=obj, new_key=key,
+                reasons=[f"目标对象键 {key} 已存在(提交时发生冲突),拒绝覆盖"]), 409
+        fresh = {r["id"]: r for r in db.execute(
+            "SELECT * FROM versions WHERE object_id=?", (oid,)).fetchall()
+            if r["id"] in source_ids}
+        stale = [sid for sid in source_ids
+                 if sid not in fresh or fresh[sid]["content"] is None
+                 or fresh[sid]["is_delete_marker"]]
+        if stale:
+            db.rollback()
+            names = ", ".join(f"ID {sid}" for sid in stale)
+            return render_template(
+                "copy_error.html", obj=obj, new_key=key,
+                reasons=[f"所选版本({names})在提交时已被清理回收,整次复制取消"]), 409
+        cur = db.execute("INSERT INTO objects(name) VALUES (?)", (key,))
+        new_oid = cur.lastrowid
+        new_ids = []
+        for sid in source_ids:
+            v = fresh[sid]
+            cur = db.execute(
+                "INSERT INTO versions(object_id, version_num, content,"
+                " is_delete_marker, created_at) VALUES (?,?,?,0,?)",
+                (new_oid, v["version_num"], v["content"], today))
+            new_ids.append(cur.lastrowid)
+        db.commit()
+    except sqlite3.IntegrityError:
+        db.rollback()
+        return render_template(
+            "copy_error.html", obj=obj, new_key=key,
+            reasons=[f"目标对象键 {key} 已存在(提交时发生冲突),拒绝覆盖"]), 409
+    except Exception:
+        db.rollback()
+        raise
+    return render_template(
+        "copy_result.html", obj=obj, new_key=key, new_oid=new_oid,
+        versions=[{"id": nid, "src_id": sid,
+                   "version_num": fresh[sid]["version_num"],
+                   "content": fresh[sid]["content"]}
+                  for sid, nid in zip(source_ids, new_ids)],
+        today=today, size=content_size)
+
+
 @app.get("/object/<int:oid>")
 def object_page(oid):
     """读取对象当前版;当前版为删除标记时显示已删除。"""
@@ -160,7 +291,8 @@ def object_page(oid):
         (oid,)).fetchall()
     current = versions[-1] if versions else None
     return render_template("object.html", obj=obj, versions=versions,
-                           current=current, size=content_size)
+                           current=current, size=content_size,
+                           copy_candidates={v["id"] for v in copy_candidates(versions)})
 
 
 @app.get("/download/<int:vid>")
@@ -298,6 +430,7 @@ def admin_reset():
     db = get_db()
     db.execute("DELETE FROM versions")
     db.execute("DELETE FROM objects")
+    db.commit()
     seed(db)
     db.commit()
     return redirect(url_for("index"))

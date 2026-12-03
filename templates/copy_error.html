@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}复制被拒绝 - 归档桶清理{% endblock %}
+{% block content %}
+<h1>复制被拒绝</h1>
+<p>未写入任何版本:本次复制整次取消。</p>
+<ul class="copy-errors">
+{% for reason in reasons %}
+  <li class="copy-error">{{ reason }}</li>
+{% endfor %}
+</ul>
+
+<p>源对象:<a href="{{ url_for('object_page', oid=obj.id) }}">{{ obj.name }}</a>
+{% if new_key %}| 目标对象键:<strong>{{ new_key }}</strong>{% endif %}</p>
+<p><a href="{{ url_for('object_page', oid=obj.id) }}">返回对象页重新选择</a></p>
+{% endblock %}

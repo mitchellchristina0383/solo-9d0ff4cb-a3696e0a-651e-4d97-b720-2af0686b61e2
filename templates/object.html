@@ -39,4 +39,26 @@
   </tr>
   {% endfor %}
 </table>
+
+<h2>复制正文版本到新对象键</h2>
+{% if copy_candidates %}
+<form method="post" action="{{ url_for('copy_versions', oid=obj.id) }}">
+  <p>勾选要复制的正文版本(删除标记与已回收正文不可复制);副本沿用原版号,
+  保留期从复制当天重新起算。</p>
+  {% for v in versions %}
+   {% if v.id in copy_candidates %}
+   <label class="ver"><input type="checkbox" name="version_ids" value="{{ v.id }}">
+     v{{ v.version_num }}({{ v.created_at }}, {{ size(v.content) }} B)</label>
+   {% endif %}
+  {% endfor %}
+  <p>
+    新对象键:
+    <input type="text" name="new_key" required maxlength="200"
+           placeholder="例如 reviews/q1-copy.txt" style="width:22rem">
+  </p>
+  <button type="submit">复制所选版本</button>
+</form>
+{% else %}
+<p>该对象没有可复制的正文版本。</p>
+{% endif %}
 {% endblock %}
